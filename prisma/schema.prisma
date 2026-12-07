@@ -1,0 +1,321 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+  moduleFormat        = "esm"
+  importFileExtension = "js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ───────────────────────────── Tenancy & auth ─────────────────────────────
+
+model Tenant {
+  id        String   @id @default(uuid())
+  name      String
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  apiKeys   ApiKey[]
+  instances Instance[]
+  contacts  Contact[]
+  messages  Message[]
+  campaigns Campaign[]
+  webhooks  Webhook[]
+  optOuts   OptOut[]
+}
+
+model ApiKey {
+  id         String    @id @default(uuid())
+  tenantId   String
+  name       String
+  /// First characters of the key, shown to the user to identify it.
+  prefix     String
+  /// sha256 of the full key. The plain key is never stored.
+  hash       String    @unique
+  lastUsedAt DateTime?
+  revokedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId])
+}
+
+// ───────────────────────────── Instances & auth state ─────────────────────────────
+
+enum InstanceStatus {
+  STARTING
+  SCAN_QR
+  CONNECTED
+  DISCONNECTED
+  LOGGED_OUT
+  FAILED
+}
+
+enum PairingMethod {
+  QR
+  CODE
+}
+
+model Instance {
+  id            String         @id @default(uuid())
+  tenantId      String
+  name          String
+  /// Phone in E.164 digits (e.g. 5511999999999). Required for pairing by code; filled after connect.
+  phone         String?
+  status        InstanceStatus @default(STARTING)
+  pairingMethod PairingMethod  @default(QR)
+  /// { minIntervalSec, maxPerHour, maxPerDay, jitterMinMs, jitterMaxMs }. Null fields fall back to env defaults.
+  rateLimit     Json?
+  lastError     String?
+  connectedAt   DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  tenant    Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  authCreds AuthCreds?
+  authKeys  AuthKey[]
+  messages  Message[]
+
+  @@index([tenantId])
+  @@index([status])
+}
+
+/// Baileys AuthenticationCreds, serialized with BufferJSON.
+model AuthCreds {
+  instanceId String   @id
+  data       Json
+  updatedAt  DateTime @updatedAt
+
+  instance Instance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+}
+
+/// Baileys Signal keys (pre-key, session, sender-key, app-state-sync-key, ...), serialized with BufferJSON.
+model AuthKey {
+  instanceId String
+  type       String
+  keyId      String
+  value      Json
+  updatedAt  DateTime @updatedAt
+
+  instance Instance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+
+  @@id([instanceId, type, keyId])
+}
+
+// ───────────────────────────── Contacts & messages ─────────────────────────────
+
+model Contact {
+  id        String   @id @default(uuid())
+  tenantId  String
+  /// E.164 digits.
+  phone     String
+  waJid     String?
+  lid       String?
+  name      String?
+  /// Template variables for campaigns.
+  vars      Json?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tenant           Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  campaignContacts CampaignContact[]
+
+  @@unique([tenantId, phone])
+}
+
+enum MessageDirection {
+  IN
+  OUT
+}
+
+enum MessageType {
+  TEXT
+  IMAGE
+  DOCUMENT
+  AUDIO
+  VIDEO
+  STICKER
+  LOCATION
+  CONTACT
+  REACTION
+  OTHER
+}
+
+enum MessageStatus {
+  QUEUED
+  SENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+  CANCELED
+  RECEIVED
+}
+
+model Message {
+  id          String           @id @default(uuid())
+  tenantId    String
+  instanceId  String
+  direction   MessageDirection
+  /// Id assigned by WhatsApp (key.id).
+  waMessageId String?
+  remoteJid   String
+  /// Phone digits of the other side, when known.
+  phone       String?
+  type        MessageType
+  /// Text, caption, file name, mimetype and other metadata.
+  content     Json
+  mediaUrl    String?
+  status      MessageStatus
+  error       String?
+  attempts    Int              @default(0)
+  sendAt      DateTime?
+  sentAt      DateTime?
+  deliveredAt DateTime?
+  readAt      DateTime?
+  campaignId  String?
+  /// Encoded WAMessage proto, used by Baileys getMessage for retries.
+  raw         Bytes?
+  createdAt   DateTime         @default(now())
+  updatedAt   DateTime         @updatedAt
+
+  tenant          Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  instance        Instance         @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+  campaign        Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  campaignContact CampaignContact?
+
+  @@index([instanceId, waMessageId])
+  @@index([tenantId, createdAt])
+  @@index([campaignId, status])
+}
+
+// ───────────────────────────── Campaigns ─────────────────────────────
+
+enum CampaignStatus {
+  DRAFT
+  RUNNING
+  PAUSED
+  CANCELED
+  DONE
+}
+
+enum LegalBasis {
+  CONSENT
+  CONTRACT
+  LEGITIMATE_INTEREST
+  LEGAL_OBLIGATION
+}
+
+model Campaign {
+  id          String         @id @default(uuid())
+  tenantId    String
+  name        String
+  template    String
+  /// Optional list of alternative templates; one is drawn per contact. Spintax {a|b} also works in any template.
+  variations  Json?
+  instanceIds String[]
+  status      CampaignStatus @default(DRAFT)
+  /// LGPD legal basis for contacting this list.
+  legalBasis  LegalBasis
+  startedAt   DateTime?
+  finishedAt  DateTime?
+  createdAt   DateTime       @default(now())
+  updatedAt   DateTime       @updatedAt
+
+  tenant   Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contacts CampaignContact[]
+  messages Message[]
+
+  @@index([tenantId])
+}
+
+enum CampaignContactStatus {
+  PENDING
+  QUEUED
+  SENT
+  DELIVERED
+  READ
+  FAILED
+  SKIPPED
+  CANCELED
+}
+
+model CampaignContact {
+  id           String                @id @default(uuid())
+  campaignId   String
+  contactId    String
+  messageId    String?               @unique
+  status       CampaignContactStatus @default(PENDING)
+  renderedText String?
+  error        String?
+  createdAt    DateTime              @default(now())
+  updatedAt    DateTime              @updatedAt
+
+  campaign Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contact  Contact  @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  message  Message? @relation(fields: [messageId], references: [id], onDelete: SetNull)
+
+  @@unique([campaignId, contactId])
+  @@index([campaignId, status])
+}
+
+// ───────────────────────────── Webhooks ─────────────────────────────
+
+model Webhook {
+  id        String   @id @default(uuid())
+  tenantId  String
+  url       String
+  /// HMAC-SHA256 secret used to sign payloads.
+  secret    String
+  /// Subscribed events, e.g. ["message.received", "message.status", "instance.status"].
+  events    String[]
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  tenant     Tenant            @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  deliveries WebhookDelivery[]
+
+  @@index([tenantId])
+}
+
+enum DeliveryStatus {
+  PENDING
+  SUCCESS
+  FAILED
+}
+
+model WebhookDelivery {
+  id           String         @id @default(uuid())
+  webhookId    String
+  event        String
+  payload      Json
+  status       DeliveryStatus @default(PENDING)
+  attempts     Int            @default(0)
+  responseCode Int?
+  lastError    String?
+  deliveredAt  DateTime?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  webhook Webhook @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+
+  @@index([webhookId, createdAt])
+}
+
+// ───────────────────────────── Opt-out ─────────────────────────────
+
+model OptOut {
+  tenantId  String
+  /// E.164 digits.
+  phone     String
+  reason    String?
+  createdAt DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, phone])
+}
